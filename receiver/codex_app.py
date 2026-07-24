@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from .config import Config, codex_environment
+from .config import Config, codex_command, codex_environment
 
 
 class CodexProtocolError(RuntimeError):
@@ -47,10 +48,12 @@ class CodexAppServer:
                 return
             await self.close()
         self.process = await asyncio.create_subprocess_exec(
-            str(self.config.codex_binary),
-            "app-server",
-            "--listen",
-            "stdio://",
+            *codex_command(
+                self.config.codex_binary,
+                "app-server",
+                "--listen",
+                "stdio://",
+            ),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -66,7 +69,7 @@ class CodexAppServer:
                 "clientInfo": {
                     "name": "telegram_ai_receiver",
                     "title": "Telegram AI Receiver",
-                    "version": "1.0.0",
+                    "version": "1.1.0",
                 },
                 "capabilities": {
                     "experimentalApi": True,
@@ -85,7 +88,20 @@ class CodexAppServer:
         if not process:
             return
         if process.returncode is None:
-            process.terminate()
+            if os.name == "nt":
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/PID",
+                    str(process.pid),
+                    "/T",
+                    "/F",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await killer.wait()
+            else:
+                process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), 5)
             except asyncio.TimeoutError:

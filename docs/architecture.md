@@ -15,7 +15,8 @@
 в приватных атомарно обновляемых JSON-файлах.
 
 `scripts/install.py` готовит изолированный runtime, приватный конфиг и точечный
-LaunchAgent без `sudo`.
+LaunchAgent на macOS или пользовательскую задачу Windows Task Scheduler без
+повышения прав.
 
 ## Поток задачи
 

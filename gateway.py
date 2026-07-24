@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import fcntl
 import hashlib
 import json
 import logging
@@ -22,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from receiver.codex_app import CodexAppServer, CodexProtocolError
-from receiver.config import Config, ConfigError
+from receiver.config import Config, ConfigError, codex_command
 from receiver.state import (
     StateStore,
     begin_pairing,
@@ -33,7 +32,13 @@ from receiver.state import (
 from receiver.telegram_api import TOKEN_PATTERN, TelegramAPI, TelegramError
 
 
-SEND_MARKER = re.compile(r"\[\[TG_SEND_PROPOSAL:(/[^\]\r\n]+)\]\]")
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+SEND_MARKER = re.compile(r"\[\[TG_SEND_PROPOSAL:([^\]\r\n]+)\]\]")
 SECRET_BYTES = (
     re.compile(rb"\b\d{6,12}:[A-Za-z0-9_-]{20,}\b"),
     re.compile(rb"-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----", re.I),
@@ -89,7 +94,8 @@ def setup_logger(log_dir: Path) -> logging.Logger:
         backupCount=3,
         encoding="utf-8",
     )
-    os.chmod(log_dir / "receiver.log", 0o600)
+    if os.name != "nt":
+        os.chmod(log_dir / "receiver.log", 0o600)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logger.addHandler(handler)
     return logger
@@ -215,16 +221,39 @@ class Receiver:
     def acquire_lock(self) -> None:
         if self.config.lock_file.is_symlink():
             raise RuntimeError("Lock file must not be a symlink")
-        self.lock_handle = self.config.lock_file.open("a+", encoding="utf-8")
-        os.chmod(self.config.lock_file, 0o600)
-        try:
-            fcntl.flock(self.lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError("Another receiver instance already owns this config") from exc
-        self.lock_handle.seek(0)
-        self.lock_handle.truncate()
-        self.lock_handle.write(f"{os.getpid()}\n")
-        self.lock_handle.flush()
+        if os.name == "nt":
+            self.lock_handle = self.config.lock_file.open("a+b")
+            self.lock_handle.seek(0, os.SEEK_END)
+            if self.lock_handle.tell() == 0:
+                self.lock_handle.write(b"\0")
+                self.lock_handle.flush()
+            self.lock_handle.seek(0)
+            try:
+                msvcrt.locking(self.lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                self.lock_handle.close()
+                self.lock_handle = None
+                raise RuntimeError(
+                    "Another receiver instance already owns this config"
+                ) from exc
+            self.lock_handle.seek(0)
+            self.lock_handle.write(f"{os.getpid()}\n".encode("ascii"))
+            self.lock_handle.flush()
+        else:
+            self.lock_handle = self.config.lock_file.open("a+", encoding="utf-8")
+            os.chmod(self.config.lock_file, 0o600)
+            try:
+                fcntl.flock(
+                    self.lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                )
+            except BlockingIOError as exc:
+                raise RuntimeError(
+                    "Another receiver instance already owns this config"
+                ) from exc
+            self.lock_handle.seek(0)
+            self.lock_handle.truncate()
+            self.lock_handle.write(f"{os.getpid()}\n")
+            self.lock_handle.flush()
 
     async def start(self) -> None:
         self.acquire_lock()
@@ -267,7 +296,11 @@ class Receiver:
         await self.tg.close()
         if self.lock_handle:
             try:
-                fcntl.flock(self.lock_handle.fileno(), fcntl.LOCK_UN)
+                if os.name == "nt":
+                    self.lock_handle.seek(0)
+                    msvcrt.locking(self.lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(self.lock_handle.fileno(), fcntl.LOCK_UN)
             finally:
                 self.lock_handle.close()
         self.log.info("event=stop")
@@ -1073,7 +1106,18 @@ class Receiver:
 
 async def doctor(config: Config, *, network: bool, smoke_codex: bool) -> int:
     checks: list[tuple[str, bool, str]] = []
-    checks.append(("config_mode_0600", stat.S_IMODE(config.config_path.stat().st_mode) == 0o600, ""))
+    config_private = (
+        True
+        if os.name == "nt"
+        else stat.S_IMODE(config.config_path.stat().st_mode) == 0o600
+    )
+    checks.append(
+        (
+            "config_private_acl" if os.name == "nt" else "config_mode_0600",
+            config_private,
+            "",
+        )
+    )
     checks.append(("config_not_symlink", not config.config_path.is_symlink(), ""))
     for name, path in (
         ("incoming", config.incoming_dir),
@@ -1082,13 +1126,18 @@ async def doctor(config: Config, *, network: bool, smoke_codex: bool) -> int:
         ("log_dir", config.log_dir),
         ("workspace", config.default_cwd),
     ):
-        ok = path.is_dir() and not path.is_symlink() and stat.S_IMODE(path.stat().st_mode) == 0o700
+        private_mode = (
+            True
+            if os.name == "nt"
+            else stat.S_IMODE(path.stat().st_mode) == 0o700
+        )
+        ok = path.is_dir() and not path.is_symlink() and private_mode
         checks.append((f"{name}_private", ok, str(path)))
     checks.append(("token_is_set", bool(config.token), "value not displayed"))
     checks.append(("codex_binary", config.codex_binary.is_file(), str(config.codex_binary)))
 
     login = subprocess.run(
-        [str(config.codex_binary), "login", "status"],
+        codex_command(config.codex_binary, "login", "status"),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -1150,7 +1199,15 @@ async def async_main(args: argparse.Namespace) -> int:
     receiver = Receiver(config)
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, receiver.stop_event.set)
+        try:
+            loop.add_signal_handler(sig, receiver.stop_event.set)
+        except NotImplementedError:
+            signal.signal(
+                sig,
+                lambda _signum, _frame: loop.call_soon_threadsafe(
+                    receiver.stop_event.set
+                ),
+            )
     try:
         await receiver.start()
         return 0

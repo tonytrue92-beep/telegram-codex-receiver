@@ -2,13 +2,14 @@
 
 ## 1. Подготовьте Codex
 
-```bash
+```text
 codex --version
 codex login status
-python3 --version
+python3 --version     # macOS
+py -3 --version       # Windows
 ```
 
-Нужны macOS, Python 3.10+ и авторизованный Codex CLI.
+Нужны macOS или Windows 10/11, Python 3.10+ и авторизованный Codex CLI.
 
 ## 2. Создайте Telegram-бота
 
@@ -17,21 +18,31 @@ python3 --version
 
 ## 3. Подготовьте приемщик
 
+macOS:
+
 ```bash
 git clone https://github.com/tonytrue92-beep/telegram-codex-receiver.git
 cd telegram-codex-receiver
 python3 scripts/install.py prepare
 ```
 
+Windows PowerShell:
+
+```powershell
+git clone https://github.com/tonytrue92-beep/telegram-codex-receiver.git
+Set-Location telegram-codex-receiver
+py -3 scripts\install.py prepare
+```
+
 Установщик:
 
-- проверит macOS, Python и наличие Codex;
-- создаст runtime в `~/.local/share/telegram-codex-receiver`;
-- создаст config в `~/.config/telegram-codex-receiver`;
-- создаст state и logs в `~/.local/state/telegram-codex-receiver`;
+- проверит ОС, Python и наличие Codex;
+- создаст runtime, config, state и logs в пользовательских каталогах ОС;
 - создаст inbox, outbox и отдельный Codex workspace;
 - установит Python-зависимости в собственный venv;
-- подготовит и проверит LaunchAgent;
+- подготовит LaunchAgent на macOS; на Windows Task Scheduler настраивается
+  командой `activate`;
+- выставит `0700`/`0600` на macOS или закрытые ACL текущего пользователя Windows;
 - запустит локальные тесты;
 - не запустит сервис до проверки.
 
@@ -46,7 +57,7 @@ python3 scripts/install.py prepare
 TELEGRAM_BOT_TOKEN=ваш_токен
 ```
 
-Проверьте права:
+На macOS проверьте права:
 
 ```bash
 chmod 600 ~/.config/telegram-codex-receiver/receiver.env
@@ -54,8 +65,9 @@ chmod 600 ~/.config/telegram-codex-receiver/receiver.env
 
 ## 5. Запустите диагностику
 
-```bash
-python3 scripts/install.py doctor
+```text
+python3 scripts/install.py doctor       # macOS
+py -3 scripts\install.py doctor         # Windows PowerShell
 ```
 
 Диагностика проверяет приватные права, Telegram `getMe`, отсутствие webhook,
@@ -67,8 +79,9 @@ Long polling и webhook одновременно не работают.
 
 ## 6. Привяжите владельца
 
-```bash
-python3 scripts/install.py pair
+```text
+python3 scripts/install.py pair         # macOS
+py -3 scripts\install.py pair           # Windows PowerShell
 ```
 
 Команда напечатает шестизначный код на 10 минут. В приватном чате с ботом:
@@ -81,13 +94,18 @@ python3 scripts/install.py pair
 
 ## 7. Включите автозапуск
 
-```bash
-python3 scripts/install.py activate
+```text
+python3 scripts/install.py activate     # macOS
 python3 scripts/install.py status
+
+py -3 scripts\install.py activate       # Windows PowerShell
+py -3 scripts\install.py status
 ```
 
-Сервис запускается в пользовательской сессии macOS через
-`io.github.antonpolakov.telegram-codex-receiver`. `sudo` не нужен.
+На macOS сервис запускается через
+`io.github.antonpolakov.telegram-codex-receiver`. На Windows создается
+пользовательское задание `TelegramCodexReceiver`, запускаемое при входе в
+систему. `sudo` и права администратора не нужны.
 
 ## 8. Приемочный тест
 

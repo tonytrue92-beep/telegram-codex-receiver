@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shlex
 import stat
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,7 +21,7 @@ def load_env(path: Path) -> dict[str, str]:
         mode = stat.S_IMODE(path.stat().st_mode)
     except FileNotFoundError as exc:
         raise ConfigError(f"Config does not exist: {path}") from exc
-    if mode & 0o077:
+    if os.name != "nt" and mode & 0o077:
         raise ConfigError(f"Config permissions must be 0600, got {mode:04o}")
 
     values: dict[str, str] = {}
@@ -122,7 +123,9 @@ class Config:
         default_cwd = _path(values, "CODEX_DEFAULT_CWD", must_exist=True)
 
         roots_raw = _required(values, "CODEX_RUNTIME_ROOTS")
-        roots = tuple(Path(item).expanduser() for item in roots_raw.split(":") if item)
+        roots = tuple(
+            Path(item).expanduser() for item in roots_raw.split(os.pathsep) if item
+        )
         if not roots or any(not item.is_absolute() for item in roots):
             raise ConfigError("CODEX_RUNTIME_ROOTS must contain absolute paths")
         for root in roots:
@@ -134,7 +137,9 @@ class Config:
             str(Path.home() / ".codex/generated_images"),
         )
         generated_roots = tuple(
-            Path(item).expanduser() for item in generated_raw.split(":") if item
+            Path(item).expanduser()
+            for item in generated_raw.split(os.pathsep)
+            if item
         )
         if not generated_roots or any(not item.is_absolute() for item in generated_roots):
             raise ConfigError(
@@ -151,9 +156,12 @@ class Config:
         if approval_policy not in {"untrusted", "on-request"}:
             raise ConfigError("CODEX_APPROVAL_POLICY must be untrusted or on-request")
 
-        for directory in (incoming, outbox, log_dir, default_cwd):
-            if stat.S_IMODE(directory.stat().st_mode) & 0o077:
-                raise ConfigError(f"Directory must not be accessible by group/others: {directory}")
+        if os.name != "nt":
+            for directory in (incoming, outbox, log_dir, default_cwd):
+                if stat.S_IMODE(directory.stat().st_mode) & 0o077:
+                    raise ConfigError(
+                        f"Directory must not be accessible by group/others: {directory}"
+                    )
 
         return cls(
             config_path=path,
@@ -208,3 +216,17 @@ def codex_environment() -> dict[str, str]:
         for key, value in os.environ.items()
         if key not in blocked_exact and not key.startswith(blocked_prefixes)
     }
+
+
+def codex_command(binary: Path, *args: str) -> list[str]:
+    """Build a safe argv for native executables and Windows .cmd/.bat shims."""
+    if os.name == "nt" and binary.suffix.lower() in {".cmd", ".bat"}:
+        command_line = subprocess.list2cmdline([str(binary), *args])
+        return [
+            os.environ.get("COMSPEC", "cmd.exe"),
+            "/d",
+            "/s",
+            "/c",
+            command_line,
+        ]
+    return [str(binary), *args]

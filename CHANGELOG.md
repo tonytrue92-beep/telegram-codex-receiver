@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.0 — 2026-07-24
+
+- Add native Windows 10/11 installation through PowerShell.
+- Run the receiver at sign-in through a current-user Task Scheduler task.
+- Protect Windows config and runtime data with current-user-only ACLs.
+- Support Windows process locking, drive-letter paths, signals and Codex `.cmd`
+  launchers.
+- Test Python 3.11 and 3.13 on both macOS and Windows in GitHub Actions.
+
 ## 1.0.1 — 2026-07-24
 
 - Detect completed Codex App Server `imageGeneration` items.

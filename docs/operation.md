@@ -2,16 +2,18 @@
 
 ## Каталоги
 
-| Назначение | Путь |
-|---|---|
-| runtime | `~/.local/share/telegram-codex-receiver` |
-| private config | `~/.config/telegram-codex-receiver/receiver.env` |
-| state и logs | `~/.local/state/telegram-codex-receiver` |
-| входящие файлы | `~/Telegram-Codex-Inbox` |
-| подтвержденные исходящие | `~/Telegram-Codex-Outbox` |
-| Codex workspace | `~/Codex-Telegram-Workspace` |
+| Назначение | macOS | Windows |
+|---|---|---|
+| runtime | `~/.local/share/telegram-codex-receiver` | `%LOCALAPPDATA%\TelegramCodexReceiver\runtime` |
+| private config | `~/.config/telegram-codex-receiver/receiver.env` | `%APPDATA%\TelegramCodexReceiver\receiver.env` |
+| state и logs | `~/.local/state/telegram-codex-receiver` | `%LOCALAPPDATA%\TelegramCodexReceiver\state` |
+| входящие файлы | `~/Telegram-Codex-Inbox` | `%USERPROFILE%\Telegram-Codex-Inbox` |
+| подтвержденные исходящие | `~/Telegram-Codex-Outbox` | `%USERPROFILE%\Telegram-Codex-Outbox` |
+| Codex workspace | `~/Codex-Telegram-Workspace` | `%USERPROFILE%\Codex-Telegram-Workspace` |
 
-Приватные каталоги имеют режим `0700`, конфиг и state-файлы — `0600`.
+На macOS приватные каталоги имеют режим `0700`, конфиг и state-файлы — `0600`.
+На Windows установщик отключает наследование ACL и оставляет полный доступ
+только текущей учетной записи.
 
 ## Обычный сценарий
 
@@ -52,6 +54,9 @@ python3 scripts/install.py status
 python3 scripts/install.py deactivate
 python3 scripts/install.py activate
 ```
+
+На Windows используйте те же команды через
+`py -3 scripts\install.py doctor|status|deactivate|activate`.
 
 Остановка сохраняет все данные. Для обновления получите новую версию
 репозитория, запустите `prepare`, затем `doctor` и `activate`.

@@ -24,7 +24,8 @@ def _atomic_json(path: Path, value: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp, path)
-        os.chmod(path, 0o600)
+        if os.name != "nt":
+            os.chmod(path, 0o600)
     finally:
         try:
             temp.unlink()
@@ -37,9 +38,10 @@ def read_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
         return dict(default)
     if path.is_symlink():
         raise RuntimeError(f"Refusing symlink state path: {path}")
-    mode = stat.S_IMODE(path.stat().st_mode)
-    if mode & 0o077:
-        raise RuntimeError(f"State permissions must be 0600: {path}")
+    if os.name != "nt":
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode & 0o077:
+            raise RuntimeError(f"State permissions must be 0600: {path}")
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
