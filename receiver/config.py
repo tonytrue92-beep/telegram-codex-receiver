@@ -225,8 +225,7 @@ def codex_command(binary: Path, *args: str) -> list[str]:
         return [
             os.environ.get("COMSPEC", "cmd.exe"),
             "/d",
-            "/s",
             "/c",
-            f'"{command_line}"',
+            command_line,
         ]
     return [str(binary), *args]

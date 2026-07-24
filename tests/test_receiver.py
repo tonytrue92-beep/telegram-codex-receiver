@@ -83,8 +83,8 @@ class EnvironmentTests(unittest.TestCase):
                 "stdio://",
             )
         self.assertTrue(command[0].lower().endswith("cmd.exe"))
-        self.assertEqual(command[1:4], ["/d", "/s", "/c"])
-        self.assertIn("codex.cmd", command[4])
+        self.assertEqual(command[1:3], ["/d", "/c"])
+        self.assertIn("codex.cmd", command[3])
 
     @unittest.skipUnless(os.name == "nt", "Windows integration test")
     def test_windows_codex_shim_executes_batch_file(self) -> None:
@@ -93,10 +93,15 @@ class EnvironmentTests(unittest.TestCase):
             shim.write_bytes(b"@echo off\r\necho codex-shim-ok %1\r\n")
             result = subprocess.run(
                 codex_command(shim, "status"),
-                check=True,
+                check=False,
                 capture_output=True,
                 text=True,
             )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"stdout={result.stdout!r} stderr={result.stderr!r}",
+        )
         self.assertIn("codex-shim-ok status", result.stdout)
 
 
