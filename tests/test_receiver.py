@@ -90,7 +90,7 @@ class EnvironmentTests(unittest.TestCase):
     def test_windows_codex_shim_executes_batch_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             shim = Path(directory) / "codex test.cmd"
-            shim.write_text("@echo off\r\necho codex-shim-ok %1\r\n", encoding="utf-8")
+            shim.write_bytes(b"@echo off\r\necho codex-shim-ok %1\r\n")
             result = subprocess.run(
                 codex_command(shim, "status"),
                 check=True,
