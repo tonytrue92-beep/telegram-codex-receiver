@@ -227,6 +227,6 @@ def codex_command(binary: Path, *args: str) -> list[str]:
             "/d",
             "/s",
             "/c",
-            command_line,
+            f'"{command_line}"',
         ]
     return [str(binary), *args]

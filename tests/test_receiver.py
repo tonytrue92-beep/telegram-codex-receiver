@@ -82,7 +82,8 @@ class EnvironmentTests(unittest.TestCase):
                 "--listen",
                 "stdio://",
             )
-        self.assertEqual(command[:4], ["cmd.exe", "/d", "/s", "/c"])
+        self.assertTrue(command[0].lower().endswith("cmd.exe"))
+        self.assertEqual(command[1:4], ["/d", "/s", "/c"])
         self.assertIn("codex.cmd", command[4])
 
     @unittest.skipUnless(os.name == "nt", "Windows integration test")
