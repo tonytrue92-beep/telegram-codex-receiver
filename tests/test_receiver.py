@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from gateway import Receiver, safe_filename, split_telegram_text
-from receiver.config import codex_environment
+from gateway import Receiver, SEND_MARKER, safe_filename, split_telegram_text
+from receiver.config import codex_command, codex_environment
 from receiver.codex_app import CodexAppServer
 from receiver.state import begin_pairing, confirm_pairing, generate_pairing
 
@@ -30,13 +31,25 @@ class TextTests(unittest.TestCase):
         self.assertNotIn("\x00", value)
         self.assertFalse(value.startswith("."))
 
+    def test_send_marker_accepts_windows_absolute_path(self) -> None:
+        match = SEND_MARKER.search(
+            r"[[TG_SEND_PROPOSAL:C:\Temp\Telegram-Codex-Outbox\demo.png]]"
+        )
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(
+            match.group(1),
+            r"C:\Temp\Telegram-Codex-Outbox\demo.png",
+        )
+
 
 class PairingTests(unittest.TestCase):
     def test_pairing_requires_code_then_one_time_nonce(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "pairing.json"
             code = generate_pairing(path, 600)
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertIsNone(begin_pairing(path, "000000", 10, 10))
             nonce = begin_pairing(path, code, 10, 10)
             self.assertIsNotNone(nonce)
@@ -59,6 +72,38 @@ class EnvironmentTests(unittest.TestCase):
         ):
             child = codex_environment()
         self.assertEqual(child, {"PATH": "/bin"})
+
+    def test_windows_codex_shim_uses_cmd_without_shell(self) -> None:
+        binary = Path("C:/Tools/codex.cmd")
+        with patch("receiver.config.os.name", "nt"):
+            command = codex_command(
+                binary,
+                "app-server",
+                "--listen",
+                "stdio://",
+            )
+        self.assertTrue(command[0].lower().endswith("cmd.exe"))
+        self.assertEqual(command[1:3], ["/d", "/c"])
+        self.assertEqual(command[3], "call")
+        self.assertTrue(command[4].endswith("codex.cmd"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows integration test")
+    def test_windows_codex_shim_executes_batch_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            shim = Path(directory) / "codex test.cmd"
+            shim.write_bytes(b"@echo off\r\necho codex-shim-ok %1\r\n")
+            result = subprocess.run(
+                codex_command(shim, "status"),
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"stdout={result.stdout!r} stderr={result.stderr!r}",
+        )
+        self.assertIn("codex-shim-ok status", result.stdout)
 
 
 class StreamingTests(unittest.TestCase):
@@ -128,7 +173,8 @@ class GeneratedMediaTests(unittest.TestCase):
             assert staged is not None
             self.assertEqual(staged.read_bytes(), source.read_bytes())
             self.assertEqual(staged.parent, outbox)
-            self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o600)
 
             blocked, reason = receiver.stage_generated_media(rejected)
             self.assertIsNone(blocked)

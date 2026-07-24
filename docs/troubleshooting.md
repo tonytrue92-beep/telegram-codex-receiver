@@ -5,7 +5,8 @@
 Причина обычно в завершении дочернего App Server, несовместимом обновлении
 протокола или конфликте с активной сессией.
 
-1. Выполните `python3 scripts/install.py doctor`.
+1. Выполните `python3 scripts/install.py doctor` на macOS или
+   `py -3 scripts\install.py doctor` на Windows.
 2. Проверьте `codex --version` и `codex login status`.
 3. Создайте новую ветку командой `/new`.
 4. Не запускайте задачу одновременно в одной сессии из Desktop/CLI и Telegram.
@@ -16,7 +17,7 @@
 
 ## `/sessions` ничего не показывает
 
-Убедитесь, что используется тот же macOS-пользователь и та же Codex home.
+Убедитесь, что используется тот же пользователь ОС и та же Codex home.
 Диагностика должна видеть авторизованный Codex. Архивные сессии не выводятся.
 
 Статус «не загружена» означает, что сессия существует, но не загружена текущим
@@ -43,7 +44,8 @@ App Server приемщика.
 ## `Another receiver instance already owns this config`
 
 Один config может обслуживаться только одним процессом. Остановите ручной
-экземпляр или LaunchAgent, затем запустите ровно один вариант.
+экземпляр, LaunchAgent или Windows scheduled task, затем запустите ровно один
+вариант.
 
 ## Config permissions must be 0600
 
@@ -52,6 +54,9 @@ chmod 600 ~/.config/telegram-codex-receiver/receiver.env
 ```
 
 Не размещайте config на общем диске и не заменяйте его symlink.
+
+На Windows эта ошибка не используется: повторите `prepare`, чтобы установщик
+заново применил приватный ACL к `%APPDATA%\TelegramCodexReceiver`.
 
 ## Переустановка
 
@@ -62,4 +67,5 @@ python3 scripts/install.py doctor
 python3 scripts/install.py activate
 ```
 
-Команда `activate` перезапускает только LaunchAgent этого проекта.
+Команда `activate` перезапускает только сервис этого проекта: LaunchAgent на
+macOS или задачу `TelegramCodexReceiver` на Windows.

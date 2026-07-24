@@ -22,6 +22,9 @@ PATTERNS = {
     "OpenAI-style secret": re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
     "private key": re.compile(r"-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----"),
     "private macOS home path": re.compile("/" + r"Users/[^/\s]+/"),
+    "private Windows home path": re.compile(
+        r"\b[A-Za-z]:\\Users\\[^\\\s]+\\", re.I
+    ),
 }
 
 

@@ -151,7 +151,8 @@ class TelegramAPI:
                         pass
                     raise
             os.replace(temp, destination)
-            os.chmod(destination, 0o600)
+            if os.name != "nt":
+                os.chmod(destination, 0o600)
             return total
         except httpx.HTTPError as exc:
             try:

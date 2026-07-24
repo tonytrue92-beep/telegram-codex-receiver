@@ -7,12 +7,13 @@ installation. Treat it as a privileged local automation service.
 
 - Only one Telegram user and one private chat can be paired.
 - Pairing uses an expiring one-use code plus an inline confirmation.
-- The bot token lives only in a private `0600` config file.
+- The bot token lives only in a private config file (`0600` on macOS or a
+  current-user-only ACL on Windows).
 - The Codex child process never receives `TELEGRAM_*` environment variables.
 - Codex works inside explicitly configured runtime roots.
 - Approval requests are returned to the paired owner in Telegram.
 - Destructive commands and deletions require two confirmations.
-- Files may leave the Mac only from the outbox and only after confirmation.
+- Files may leave the computer only from the outbox and only after confirmation.
 - Generated media is accepted only from explicitly trusted Codex media roots,
   then copied into the outbox and sent automatically to the paired owner.
 - Attachments are untrusted input and are never treated as instructions.
