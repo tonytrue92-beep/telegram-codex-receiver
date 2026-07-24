@@ -221,6 +221,20 @@ class CodexAppServer:
             if (
                 method == "item/completed"
                 and isinstance(item, dict)
+                and item.get("type") == "imageGeneration"
+                and item.get("status") == "completed"
+                and isinstance(item.get("savedPath"), str)
+            ):
+                turn_id = str(params.get("turnId") or self.active_turn_id or "")
+                if turn_id:
+                    result = self._turn_results.setdefault(turn_id, {})
+                    generated = result.setdefault("generated_media", [])
+                    saved_path = str(item["savedPath"])
+                    if isinstance(generated, list) and saved_path not in generated:
+                        generated.append(saved_path)
+            if (
+                method == "item/completed"
+                and isinstance(item, dict)
                 and item.get("type") == "agentMessage"
             ):
                 turn_id = str(params.get("turnId") or self.active_turn_id or "")

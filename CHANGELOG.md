@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1 — 2026-07-24
+
+- Detect completed Codex App Server `imageGeneration` items.
+- Accept generated media only from explicitly trusted local roots.
+- Safely stage generated images in the private outbox.
+- Automatically send each validated generated media file to the Telegram owner.
+- Skip the empty-response placeholder when a turn produced media.
+
 ## 1.0.0 — 2026-07-24
 
 - Owner-only Telegram pairing with one-use expiring code.

@@ -5,9 +5,10 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
-from gateway import safe_filename, split_telegram_text
+from gateway import Receiver, safe_filename, split_telegram_text
 from receiver.config import codex_environment
 from receiver.codex_app import CodexAppServer
 from receiver.state import begin_pairing, confirm_pairing, generate_pairing
@@ -74,6 +75,94 @@ class StreamingTests(unittest.TestCase):
             {"turnId": "turn-1", "itemId": "item-1", "delta": "Привет"},
         )
         self.assertEqual(received, [("turn-1", "Привет")])
+
+    def test_completed_image_generation_is_attached_to_turn_result(self) -> None:
+        app = object.__new__(CodexAppServer)
+        app.stream_handler = None
+        app._items = {}
+        app.active_turn_id = None
+        app._turn_results = {}
+        app._turn_events = {}
+        app._handle_notification(
+            "item/completed",
+            {
+                "turnId": "turn-2",
+                "item": {
+                    "id": "image-1",
+                    "type": "imageGeneration",
+                    "status": "completed",
+                    "savedPath": "/trusted/generated/image.png",
+                },
+            },
+        )
+        self.assertEqual(
+            app._turn_results["turn-2"]["generated_media"],
+            ["/trusted/generated/image.png"],
+        )
+
+
+class GeneratedMediaTests(unittest.TestCase):
+    def test_generated_media_is_copied_only_from_trusted_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            generated = root / "generated"
+            outbox = root / "outbox"
+            outside = root / "outside"
+            for path in (generated, outbox, outside):
+                path.mkdir(mode=0o700)
+            source = generated / "image.png"
+            source.write_bytes(b"\x89PNG\r\nsafe-test-image")
+            rejected = outside / "image.png"
+            rejected.write_bytes(b"\x89PNG\r\noutside")
+
+            receiver = object.__new__(Receiver)
+            receiver.config = SimpleNamespace(
+                generated_media_roots=(generated,),
+                outbox_dir=outbox,
+                max_outbound_bytes=1_000_000,
+            )
+
+            staged, reason = receiver.stage_generated_media(source)
+            self.assertEqual(reason, "ok")
+            self.assertIsNotNone(staged)
+            assert staged is not None
+            self.assertEqual(staged.read_bytes(), source.read_bytes())
+            self.assertEqual(staged.parent, outbox)
+            self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o600)
+
+            blocked, reason = receiver.stage_generated_media(rejected)
+            self.assertIsNone(blocked)
+            self.assertIn("вне разрешенной", reason)
+
+
+class GeneratedMediaDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_valid_generated_media_is_sent_without_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            generated = root / "generated"
+            outbox = root / "outbox"
+            generated.mkdir(mode=0o700)
+            outbox.mkdir(mode=0o700)
+            source = generated / "image.png"
+            source.write_bytes(b"\x89PNG\r\nsafe-test-image")
+
+            receiver = object.__new__(Receiver)
+            receiver.config = SimpleNamespace(
+                generated_media_roots=(generated,),
+                outbox_dir=outbox,
+                max_outbound_bytes=1_000_000,
+            )
+            receiver.log = Mock()
+            receiver.tg = SimpleNamespace(
+                send_document=AsyncMock(),
+                send_message=AsyncMock(),
+            )
+
+            sent = await receiver.send_generated_media(42, source)
+
+            self.assertTrue(sent)
+            receiver.tg.send_document.assert_awaited_once()
+            receiver.tg.send_message.assert_not_awaited()
 
 
 if __name__ == "__main__":

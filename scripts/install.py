@@ -116,6 +116,7 @@ def prepare() -> None:
                 "CODEX_BINARY": str(codex),
                 "WORKSPACE_DIR": str(WORKSPACE),
                 "RUNTIME_ROOTS": roots,
+                "GENERATED_MEDIA_ROOT": str(HOME / ".codex/generated_images"),
             },
         )
         CONFIG.write_text(config_text, encoding="utf-8")
