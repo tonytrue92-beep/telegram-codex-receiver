@@ -98,6 +98,7 @@ class Config:
     codex_binary: Path
     default_cwd: Path
     runtime_roots: tuple[Path, ...]
+    generated_media_roots: tuple[Path, ...]
     permission_profile: str
     approval_policy: str
     long_poll_timeout: int
@@ -128,6 +129,21 @@ class Config:
             if root.is_symlink() or not root.is_dir():
                 raise ConfigError(f"Invalid runtime root: {root}")
 
+        generated_raw = values.get(
+            "CODEX_GENERATED_MEDIA_ROOTS",
+            str(Path.home() / ".codex/generated_images"),
+        )
+        generated_roots = tuple(
+            Path(item).expanduser() for item in generated_raw.split(":") if item
+        )
+        if not generated_roots or any(not item.is_absolute() for item in generated_roots):
+            raise ConfigError(
+                "CODEX_GENERATED_MEDIA_ROOTS must contain absolute paths"
+            )
+        for root in generated_roots:
+            if root.is_symlink():
+                raise ConfigError(f"Invalid generated media root: {root}")
+
         permission_profile = values.get("CODEX_PERMISSION_PROFILE", ":workspace")
         if permission_profile != ":workspace":
             raise ConfigError("Only the :workspace permission profile is supported")
@@ -151,6 +167,7 @@ class Config:
             codex_binary=codex_binary,
             default_cwd=default_cwd,
             runtime_roots=roots,
+            generated_media_roots=generated_roots,
             permission_profile=permission_profile,
             approval_policy=approval_policy,
             long_poll_timeout=_integer(

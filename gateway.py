@@ -62,6 +62,21 @@ BLOCKED_SUFFIXES = {
     ".sqlite3",
     ".db",
 }
+GENERATED_MEDIA_SUFFIXES = {
+    ".gif",
+    ".jpeg",
+    ".jpg",
+    ".m4a",
+    ".m4v",
+    ".mov",
+    ".mp3",
+    ".mp4",
+    ".ogg",
+    ".png",
+    ".wav",
+    ".webm",
+    ".webp",
+}
 
 
 def setup_logger(log_dir: Path) -> logging.Logger:
@@ -627,10 +642,24 @@ class Receiver:
                 final_text = str(result.get("final_text") or "")
                 marker = SEND_MARKER.search(final_text)
                 clean_text = SEND_MARKER.sub("", final_text).strip()
-                for chunk in split_telegram_text(clean_text, self.config.max_text_units):
-                    await self.tg.send_message(chat_id, chunk)
+                generated_media = [
+                    Path(value)
+                    for value in result.get("generated_media", [])
+                    if isinstance(value, str)
+                ]
+                if clean_text:
+                    for chunk in split_telegram_text(
+                        clean_text, self.config.max_text_units
+                    ):
+                        await self.tg.send_message(chat_id, chunk)
+                elif not generated_media:
+                    await self.tg.send_message(
+                        chat_id, "(Codex завершил задачу без текстового ответа.)"
+                    )
                 if marker:
                     await self.offer_file(chat_id, Path(marker.group(1).strip()))
+                for generated_path in generated_media:
+                    await self.send_generated_media(chat_id, generated_path)
             elif status == "interrupted":
                 preview_status = "⏹ Задача остановлена."
                 await self.tg.send_message(chat_id, "Задача остановлена.")
@@ -903,6 +932,111 @@ class Receiver:
         if any(pattern.search(sample) for pattern in SECRET_BYTES):
             return None, "содержимое похоже на секрет"
         return resolved, "ok"
+
+    def stage_generated_media(self, candidate: Path) -> tuple[Path | None, str]:
+        if not candidate.is_absolute():
+            return None, "путь сгенерированного файла должен быть абсолютным"
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            return None, "сгенерированный файл не найден"
+        if candidate != resolved or candidate.is_symlink():
+            return None, "symlink и непрямые пути запрещены"
+
+        trusted_root: Path | None = None
+        for configured_root in self.config.generated_media_roots:
+            try:
+                root = configured_root.resolve(strict=True)
+                resolved.relative_to(root)
+            except (OSError, ValueError):
+                continue
+            if configured_root.is_symlink() or not root.is_dir():
+                continue
+            trusted_root = root
+            break
+        if trusted_root is None:
+            return None, "файл находится вне разрешенной папки генерации Codex"
+
+        current = resolved
+        while current != trusted_root:
+            if current.is_symlink():
+                return None, "symlink в пути запрещен"
+            current = current.parent
+
+        try:
+            info = resolved.stat()
+        except OSError:
+            return None, "сгенерированный файл недоступен"
+        if not stat.S_ISREG(info.st_mode):
+            return None, "разрешены только обычные файлы"
+        if resolved.suffix.lower() not in GENERATED_MEDIA_SUFFIXES:
+            return None, "формат сгенерированного медиафайла не разрешен"
+        if info.st_size > self.config.max_outbound_bytes:
+            return None, "сгенерированный файл превышает лимит"
+
+        destination = self.config.outbox_dir / safe_filename(
+            resolved.name, "generated-media.bin"
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        try:
+            source_fd = os.open(resolved, os.O_RDONLY)
+            destination_fd = os.open(destination, flags, 0o600)
+            try:
+                total = 0
+                while True:
+                    chunk = os.read(source_fd, 1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > self.config.max_outbound_bytes:
+                        raise RuntimeError("generated media exceeded configured limit")
+                    remaining = memoryview(chunk)
+                    while remaining:
+                        written = os.write(destination_fd, remaining)
+                        if written <= 0:
+                            raise OSError("short write while staging generated media")
+                        remaining = remaining[written:]
+                os.fsync(destination_fd)
+            finally:
+                os.close(source_fd)
+                os.close(destination_fd)
+        except (OSError, RuntimeError):
+            try:
+                destination.unlink()
+            except FileNotFoundError:
+                pass
+            return None, "не удалось безопасно скопировать медиафайл в outbox"
+
+        validated, reason = self.validate_outbound(destination)
+        if validated is None:
+            try:
+                destination.unlink()
+            except FileNotFoundError:
+                pass
+            return None, reason
+        return validated, "ok"
+
+    async def send_generated_media(self, chat_id: int, candidate: Path) -> bool:
+        staged, reason = self.stage_generated_media(candidate)
+        if staged is None:
+            self.log.warning("event=generated_media_blocked reason=%s", reason)
+            await self.tg.send_message(
+                chat_id,
+                f"Медиафайл создан, но приемщик заблокировал отправку: {reason}",
+            )
+            return False
+        self.log.info(
+            "event=generated_media_staged name=%s size=%s",
+            staged.name,
+            staged.stat().st_size,
+        )
+        await self.tg.send_document(chat_id, staged)
+        self.log.info(
+            "event=generated_media_sent name=%s size=%s",
+            staged.name,
+            staged.stat().st_size,
+        )
+        return True
 
     async def offer_file(self, chat_id: int, candidate: Path) -> None:
         path, reason = self.validate_outbound(candidate)
