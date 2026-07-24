@@ -84,7 +84,8 @@ class EnvironmentTests(unittest.TestCase):
             )
         self.assertTrue(command[0].lower().endswith("cmd.exe"))
         self.assertEqual(command[1:3], ["/d", "/c"])
-        self.assertIn("codex.cmd", command[3])
+        self.assertEqual(command[3], "call")
+        self.assertTrue(command[4].endswith("codex.cmd"))
 
     @unittest.skipUnless(os.name == "nt", "Windows integration test")
     def test_windows_codex_shim_executes_batch_file(self) -> None:

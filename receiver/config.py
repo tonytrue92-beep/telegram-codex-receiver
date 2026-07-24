@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import shlex
 import stat
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -221,11 +220,12 @@ def codex_environment() -> dict[str, str]:
 def codex_command(binary: Path, *args: str) -> list[str]:
     """Build a safe argv for native executables and Windows .cmd/.bat shims."""
     if os.name == "nt" and binary.suffix.lower() in {".cmd", ".bat"}:
-        command_line = subprocess.list2cmdline([str(binary), *args])
         return [
             os.environ.get("COMSPEC", "cmd.exe"),
             "/d",
             "/c",
-            command_line,
+            "call",
+            str(binary),
+            *args,
         ]
     return [str(binary), *args]
