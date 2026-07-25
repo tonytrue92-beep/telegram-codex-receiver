@@ -73,7 +73,7 @@ class CodexAppServer:
                 "clientInfo": {
                     "name": "telegram_ai_receiver",
                     "title": "Telegram AI Receiver",
-                    "version": "1.2.0",
+                    "version": "1.2.1",
                 },
                 "capabilities": {
                     "experimentalApi": True,
