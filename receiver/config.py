@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -240,4 +241,12 @@ def codex_command(binary: Path, *args: str) -> list[str]:
             str(binary),
             *args,
         ]
+    if binary.suffix.lower() == ".js":
+        node = shutil.which("node")
+        candidates = [Path(node)] if node else []
+        if os.name != "nt":
+            candidates.extend((Path("/opt/homebrew/bin/node"), Path("/usr/local/bin/node")))
+        for candidate in candidates:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return [str(candidate), str(binary), *args]
     return [str(binary), *args]

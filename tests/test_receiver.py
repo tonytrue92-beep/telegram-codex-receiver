@@ -153,6 +153,18 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(command[3], "call")
         self.assertTrue(command[4].endswith("codex.cmd"))
 
+    def test_javascript_codex_launcher_uses_node_without_shell_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            node = root / "node"
+            launcher = root / "codex.js"
+            node.write_text("#!/bin/sh\n", encoding="utf-8")
+            launcher.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+            node.chmod(0o700)
+            with patch("receiver.config.shutil.which", return_value=str(node)):
+                command = codex_command(launcher, "app-server")
+        self.assertEqual(command, [str(node), str(launcher), "app-server"])
+
     @unittest.skipUnless(os.name == "nt", "Windows integration test")
     def test_windows_codex_shim_executes_batch_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

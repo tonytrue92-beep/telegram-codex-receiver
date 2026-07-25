@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.1 — 2026-07-25
+
+- Launch JavaScript-based Codex CLI installations through a detected Node.js
+  executable, including Homebrew paths on macOS. This keeps Codex App Server
+  available when the receiver runs under launchd's minimal environment.
+
 ## 1.2.0 — 2026-07-25
 
 - Persist up to 10 pending Telegram tasks and run them in FIFO order.
