@@ -14,20 +14,24 @@ class CodexProtocolError(RuntimeError):
     pass
 
 
-ApprovalHandler = Callable[[str, dict[str, Any], dict[str, Any] | None], Awaitable[dict[str, Any]]]
+RequestHandler = Callable[[str, dict[str, Any], dict[str, Any] | None], Awaitable[dict[str, Any]]]
 StreamHandler = Callable[[str, str], None]
+PlanHandler = Callable[[str, list[dict[str, Any]], str | None], None]
+TurnStartedHandler = Callable[[str, str], Awaitable[None]]
 
 
 class CodexAppServer:
     def __init__(
         self,
         config: Config,
-        approval_handler: ApprovalHandler,
+        request_handler: RequestHandler,
         stream_handler: StreamHandler | None = None,
+        plan_handler: PlanHandler | None = None,
     ):
         self.config = config
-        self.approval_handler = approval_handler
+        self.request_handler = request_handler
         self.stream_handler = stream_handler
+        self.plan_handler = plan_handler
         self.process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -69,7 +73,7 @@ class CodexAppServer:
                 "clientInfo": {
                     "name": "telegram_ai_receiver",
                     "title": "Telegram AI Receiver",
-                    "version": "1.1.0",
+                    "version": "1.2.0",
                 },
                 "capabilities": {
                     "experimentalApi": True,
@@ -206,7 +210,7 @@ class CodexAppServer:
         item_id = params.get("itemId")
         item = self._items.get(str(item_id)) if item_id is not None else None
         try:
-            result = await self.approval_handler(method, params, item)
+            result = await self.request_handler(method, params, item)
             await self._send({"id": request_id, "result": result})
         except Exception:
             await self._send(
@@ -214,7 +218,7 @@ class CodexAppServer:
                     "id": request_id,
                     "error": {
                         "code": -32000,
-                        "message": "Telegram approval was unavailable; request denied",
+                        "message": "Telegram response was unavailable; request cancelled",
                     },
                 }
             )
@@ -230,6 +234,21 @@ class CodexAppServer:
                 and delta
             ):
                 self.stream_handler(turn_id, delta)
+        elif method == "turn/plan/updated":
+            turn_id = params.get("turnId")
+            plan = params.get("plan")
+            explanation = params.get("explanation")
+            if (
+                self.plan_handler
+                and isinstance(turn_id, str)
+                and isinstance(plan, list)
+            ):
+                safe_plan = [item for item in plan if isinstance(item, dict)]
+                self.plan_handler(
+                    turn_id,
+                    safe_plan,
+                    str(explanation) if isinstance(explanation, str) else None,
+                )
         elif method in {"item/started", "item/completed"}:
             item = params.get("item")
             if isinstance(item, dict) and item.get("id"):
@@ -401,6 +420,7 @@ class CodexAppServer:
         text: str,
         local_image: Path | None = None,
         fork_from_thread_id: str | None = None,
+        turn_started_handler: TurnStartedHandler | None = None,
     ) -> tuple[str, dict[str, Any]]:
         async with self._turn_lock:
             await self.start()
@@ -427,6 +447,8 @@ class CodexAppServer:
                 raise CodexProtocolError("turn/start returned no turn id")
             turn_id = str(turn["id"])
             self.active_turn_id = turn_id
+            if turn_started_handler is not None:
+                await turn_started_handler(actual_thread_id, turn_id)
             event = asyncio.Event()
             self._turn_events[turn_id] = event
             existing = self._turn_results.setdefault(turn_id, {})
@@ -445,6 +467,59 @@ class CodexAppServer:
                 self._turn_events.pop(turn_id, None)
                 self._turn_results.pop(turn_id, None)
                 self.active_turn_id = None
+
+    async def read_turn(
+        self, thread_id: str, turn_id: str
+    ) -> dict[str, Any] | None:
+        await self.start()
+        response = await self.request(
+            "thread/read",
+            {"threadId": thread_id, "includeTurns": True},
+            timeout=30,
+        )
+        thread = response.get("thread")
+        if not isinstance(thread, dict):
+            raise CodexProtocolError("thread/read returned an invalid thread")
+        turns = thread.get("turns")
+        if not isinstance(turns, list):
+            raise CodexProtocolError("thread/read returned no turn history")
+        selected = next(
+            (
+                turn
+                for turn in turns
+                if isinstance(turn, dict) and str(turn.get("id") or "") == turn_id
+            ),
+            None,
+        )
+        if selected is None:
+            return None
+        result: dict[str, Any] = {"status": selected.get("status")}
+        error = selected.get("error")
+        if isinstance(error, dict):
+            result["error"] = str(error.get("message") or "Codex turn failed")[:500]
+        final_text = ""
+        generated_media: list[str] = []
+        items = selected.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "agentMessage" and item.get("phase") in (
+                    None,
+                    "final_answer",
+                ):
+                    final_text = str(item.get("text") or "")
+                elif (
+                    item.get("type") == "imageGeneration"
+                    and item.get("status") == "completed"
+                    and isinstance(item.get("savedPath"), str)
+                ):
+                    generated_media.append(str(item["savedPath"]))
+        if final_text:
+            result["final_text"] = final_text
+        if generated_media:
+            result["generated_media"] = generated_media
+        return result
 
     async def interrupt(self) -> bool:
         if not self.active_thread_id or not self.active_turn_id:

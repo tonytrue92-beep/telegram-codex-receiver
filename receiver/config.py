@@ -107,6 +107,8 @@ class Config:
     approval_timeout: int
     pairing_ttl: int
     max_text_units: int
+    pending_turns_max: int
+    pending_turn_max_age: int
 
     @classmethod
     def from_file(cls, path: Path, *, allow_empty_token: bool = False) -> "Config":
@@ -202,6 +204,16 @@ class Config:
             ),
             max_text_units=_integer(
                 values, "TELEGRAM_MAX_TEXT_UNITS", 3800, minimum=1000, maximum=4000
+            ),
+            pending_turns_max=_integer(
+                values, "TELEGRAM_PENDING_TURNS_MAX", 10, minimum=1, maximum=50
+            ),
+            pending_turn_max_age=_integer(
+                values,
+                "TELEGRAM_PENDING_TURN_MAX_AGE_SECONDS",
+                7200,
+                minimum=300,
+                maximum=86400,
             ),
         )
 

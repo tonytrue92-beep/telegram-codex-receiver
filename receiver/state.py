@@ -54,22 +54,43 @@ def read_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
 class StateStore:
     def __init__(self, path: Path):
         self.path = path
+        defaults = {
+            "version": 2,
+            "offset": 0,
+            "owner_user_id": None,
+            "owner_chat_id": None,
+            "bot_username": None,
+            "current_thread_id": None,
+            "fork_source_thread_id": None,
+            "sessions": [],
+            "queue": [],
+            "active_turn": None,
+            "pending_delivery": None,
+        }
         self.data = read_json(
             path,
-            {
-                "version": 1,
-                "offset": 0,
-                "owner_user_id": None,
-                "owner_chat_id": None,
-                "bot_username": None,
-                "current_thread_id": None,
-                "fork_source_thread_id": None,
-                "sessions": [],
-            },
+            defaults,
         )
         changed = False
-        if "fork_source_thread_id" not in self.data:
-            self.data["fork_source_thread_id"] = None
+        for key, value in defaults.items():
+            if key not in self.data:
+                self.data[key] = value
+                changed = True
+        if self.data.get("version") != 2:
+            self.data["version"] = 2
+            changed = True
+        if not isinstance(self.data.get("queue"), list):
+            self.data["queue"] = []
+            changed = True
+        if self.data.get("active_turn") is not None and not isinstance(
+            self.data.get("active_turn"), dict
+        ):
+            self.data["active_turn"] = None
+            changed = True
+        if self.data.get("pending_delivery") is not None and not isinstance(
+            self.data.get("pending_delivery"), dict
+        ):
+            self.data["pending_delivery"] = None
             changed = True
         for item in self.data.get("sessions", []):
             if "owned_by_receiver" not in item:
@@ -153,6 +174,134 @@ class StateStore:
         self.data["current_thread_id"] = None
         self.data["fork_source_thread_id"] = None
         self.save()
+
+    def enqueue(
+        self,
+        text: str,
+        local_image: Path | None,
+        *,
+        max_items: int,
+        max_age_seconds: int,
+        plan_mode: bool = False,
+    ) -> dict[str, Any] | None:
+        self.prune_queue()
+        queue = self.data["queue"]
+        if len(queue) >= max_items:
+            return None
+        now = int(time.time())
+        item = {
+            "id": secrets.token_hex(4),
+            "text": text,
+            "local_image": str(local_image) if local_image is not None else None,
+            "created_at": now,
+            "expires_at": now + max_age_seconds,
+            "plan_mode": bool(plan_mode),
+        }
+        queue.append(item)
+        self.save()
+        return dict(item)
+
+    def prune_queue(self, now: int | None = None) -> int:
+        cutoff = int(time.time()) if now is None else now
+        queue = self.data.get("queue", [])
+        kept: list[dict[str, Any]] = []
+        for item in queue:
+            if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+                continue
+            try:
+                expires_at = int(item.get("expires_at") or 0)
+            except (TypeError, ValueError):
+                continue
+            if expires_at >= cutoff:
+                kept.append(item)
+        removed = len(queue) - len(kept)
+        if removed:
+            self.data["queue"] = kept
+            self.save()
+        return removed
+
+    def pop_queue(self) -> dict[str, Any] | None:
+        self.prune_queue()
+        queue = self.data.get("queue", [])
+        if not queue:
+            return None
+        item = queue.pop(0)
+        self.save()
+        return dict(item)
+
+    def remove_queue(self, selector: str) -> bool:
+        queue = self.data.get("queue", [])
+        index: int | None = None
+        if selector.isdigit():
+            candidate = int(selector) - 1
+            if 0 <= candidate < len(queue):
+                index = candidate
+        else:
+            matches = [
+                position
+                for position, item in enumerate(queue)
+                if str(item.get("id", "")).startswith(selector)
+            ]
+            if len(matches) == 1:
+                index = matches[0]
+        if index is None:
+            return False
+        queue.pop(index)
+        self.save()
+        return True
+
+    def clear_queue(self) -> int:
+        count = len(self.data.get("queue", []))
+        if count:
+            self.data["queue"] = []
+            self.save()
+        return count
+
+    def set_active_turn(
+        self, *, job_id: str, thread_id: str, turn_id: str, started_at: int
+    ) -> None:
+        self.data["active_turn"] = {
+            "job_id": job_id,
+            "thread_id": thread_id,
+            "turn_id": turn_id,
+            "started_at": started_at,
+        }
+        self.save()
+
+    def clear_active_turn(self) -> None:
+        if self.data.get("active_turn") is not None:
+            self.data["active_turn"] = None
+            self.save()
+
+    def stage_delivery(
+        self,
+        *,
+        job_id: str,
+        thread_id: str,
+        turn_id: str,
+        result: dict[str, Any],
+    ) -> None:
+        self.data["active_turn"] = None
+        self.data["pending_delivery"] = {
+            "job_id": job_id,
+            "thread_id": thread_id,
+            "turn_id": turn_id,
+            "result": result,
+            "delivery_started": False,
+            "created_at": int(time.time()),
+        }
+        self.save()
+
+    def mark_delivery_started(self) -> None:
+        pending = self.data.get("pending_delivery")
+        if isinstance(pending, dict) and not pending.get("delivery_started"):
+            pending["delivery_started"] = True
+            self.save()
+
+    def clear_delivery(self) -> None:
+        if self.data.get("pending_delivery") is not None:
+            self.data["pending_delivery"] = None
+            self.save()
 
     def select_session(self, selector: str) -> str | None:
         sessions = self.data.get("sessions", [])

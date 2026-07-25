@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.0 — 2026-07-25
+
+- Persist up to 10 pending Telegram tasks and run them in FIFO order.
+- Add `/queue`, item cancellation, queue clearing and configurable expiration.
+- Journal every started Codex turn and completed result with atomic private state.
+- Recover completed turns through `thread/read` after an App Server restart.
+- Avoid automatic duplicate delivery when a restart makes Telegram delivery uncertain.
+- Add `/recover check|resend|discard` for explicit recovery control.
+- Render native Codex `request_user_input` questions as Telegram buttons.
+- Stream structured Codex plan updates and add the guarded `/plan` workflow.
+- Expand reliability tests from 11 to 17 cases.
+
 ## 1.1.0 — 2026-07-24
 
 - Add native Windows 10/11 installation through PowerShell.
