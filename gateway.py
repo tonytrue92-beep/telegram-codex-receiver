@@ -199,6 +199,14 @@ class PendingFile:
     expires_at: float
 
 
+@dataclass
+class PendingInput:
+    future: asyncio.Future[str]
+    expires_at: float
+    allow_other: bool
+    options: tuple[str, ...]
+
+
 class Receiver:
     def __init__(self, config: Config):
         self.config = config
@@ -206,17 +214,23 @@ class Receiver:
         self.log = setup_logger(config.log_dir)
         self.tg = TelegramAPI(config.token, config.long_poll_timeout)
         self.codex = CodexAppServer(
-            config, self.request_approval, self.capture_stream_delta
+            config,
+            self.request_codex,
+            self.capture_stream_delta,
+            self.capture_plan_update,
         )
         self.stop_event = asyncio.Event()
         self.turn_task: asyncio.Task[None] | None = None
         self.pending_approvals: dict[str, PendingApproval] = {}
+        self.pending_inputs: dict[str, PendingInput] = {}
+        self.awaiting_input_nonce: str | None = None
         self.pending_files: dict[str, PendingFile] = {}
         self.session_catalog: list[dict[str, Any]] = []
         self.session_catalog_at = 0.0
         self.lock_handle: Any = None
         self.live_turn_id: str | None = None
         self.live_text = ""
+        self.live_plan = ""
 
     def acquire_lock(self) -> None:
         if self.config.lock_file.is_symlink():
@@ -274,12 +288,17 @@ class Receiver:
                     {"command": "sessions", "description": "список сессий"},
                     {"command": "use", "description": "выбрать сессию"},
                     {"command": "status", "description": "состояние"},
+                    {"command": "queue", "description": "очередь задач"},
+                    {"command": "plan", "description": "сначала согласовать план"},
+                    {"command": "recover", "description": "восстановление доставки"},
                     {"command": "cancel", "description": "остановить задачу"},
                     {"command": "send", "description": "предложить файл из outbox"},
                 ]
             },
         )
         self.log.info("event=start bot_username=%s", username)
+        await self.recover_on_start()
+        await self.start_next_queued()
         await self.poll_loop()
 
     async def close(self) -> None:
@@ -292,6 +311,9 @@ class Receiver:
         for pending in self.pending_approvals.values():
             if not pending.future.done():
                 pending.future.set_result(False)
+        for pending in self.pending_inputs.values():
+            if not pending.future.done():
+                pending.future.cancel()
         await self.codex.close()
         await self.tg.close()
         if self.lock_handle:
@@ -391,17 +413,42 @@ class Receiver:
             self.log.warning("event=owner_gate_denied")
             return
 
+        if self.awaiting_input_nonce and text and not text.startswith("/"):
+            nonce = self.awaiting_input_nonce
+            pending_input = self.pending_inputs.get(nonce)
+            self.awaiting_input_nonce = None
+            if (
+                pending_input
+                and pending_input.expires_at >= time.time()
+                and not pending_input.future.done()
+            ):
+                pending_input.future.set_result(text)
+                await self.tg.send_message(chat_id, "Ответ передан в Codex.")
+            else:
+                await self.tg.send_message(chat_id, "Этот вопрос уже закрыт.")
+            return
+
         command, _, argument = text.partition(" ")
         command = command.split("@", 1)[0].lower()
+        plan_mode = False
         if command in {"/start", "/help"}:
             await self.send_help(chat_id)
             return
         if command == "/status":
             await self.send_status(chat_id)
             return
+        if command == "/queue":
+            await self.handle_queue_command(chat_id, argument.strip())
+            return
+        if command == "/recover":
+            await self.handle_recover_command(chat_id, argument.strip())
+            return
         if command == "/new":
-            if self.busy:
-                await self.tg.send_message(chat_id, "Сначала завершите задачу или используйте /cancel.")
+            if self.busy or self.recovery_pending:
+                await self.tg.send_message(
+                    chat_id,
+                    "Сначала завершите задачу или разберите /recover.",
+                )
             else:
                 self.state.new_session()
                 await self.tg.send_message(chat_id, "Создана новая сессия. Следующее сообщение начнёт её.")
@@ -410,14 +457,23 @@ class Receiver:
             await self.send_sessions(chat_id, argument.strip())
             return
         if command == "/use":
-            if self.busy:
-                await self.tg.send_message(chat_id, "Нельзя переключить сессию во время задачи.")
+            if self.busy or self.recovery_pending:
+                await self.tg.send_message(
+                    chat_id,
+                    "Нельзя переключить сессию во время задачи или восстановления.",
+                )
             else:
                 await self.use_global_session(chat_id, argument.strip())
             return
         if command == "/cancel":
             if await self.codex.interrupt():
                 await self.tg.send_message(chat_id, "Отмена отправлена в Codex.")
+            elif self.recovery_pending:
+                await self.tg.send_message(
+                    chat_id,
+                    "Активный процесс уже недоступен. Используйте /recover check "
+                    "или /recover discard.",
+                )
             else:
                 await self.tg.send_message(chat_id, "Активной задачи нет.")
             return
@@ -427,13 +483,23 @@ class Receiver:
             else:
                 await self.offer_file(chat_id, Path(argument.strip()))
             return
+        if command == "/plan":
+            if not argument.strip():
+                await self.tg.send_message(
+                    chat_id, "Используйте /plan ОПИСАНИЕ ЗАДАЧИ."
+                )
+                return
+            plan_mode = True
+            text = (
+                "Сначала составь безопасный пошаговый план этой задачи. "
+                "Не изменяй файлы и не запускай изменяющие состояние команды до "
+                "подтверждения. Покажи план и обязательно вызови request_user_input "
+                "с вариантами «Продолжить», «Изменить план», «Отмена». Продолжай "
+                "реализацию только после ответа «Продолжить».\n\n"
+                f"Задача:\n{argument.strip()}"
+            )
         if text.startswith("/") and command:
             await self.tg.send_message(chat_id, "Неизвестная команда. Используйте /help.")
-            return
-        if self.busy:
-            await self.tg.send_message(
-                chat_id, "Codex уже выполняет задачу. Дождитесь ответа или используйте /cancel."
-            )
             return
 
         attachment_path: Path | None = None
@@ -468,13 +534,52 @@ class Receiver:
         if not text:
             await self.tg.send_message(chat_id, "Пришлите текст, фото или документ.")
             return
-        self.turn_task = asyncio.create_task(
-            self.run_user_turn(chat_id, text, local_image), name="codex-turn"
-        )
+        job = {
+            "id": secrets.token_hex(4),
+            "text": text,
+            "local_image": str(local_image) if local_image is not None else None,
+            "plan_mode": plan_mode,
+            "created_at": int(time.time()),
+        }
+        if self.busy or self.recovery_pending:
+            queued = self.state.enqueue(
+                text,
+                local_image,
+                max_items=self.config.pending_turns_max,
+                max_age_seconds=self.config.pending_turn_max_age,
+                plan_mode=plan_mode,
+            )
+            if queued is None:
+                await self.tg.send_message(
+                    chat_id,
+                    f"Очередь заполнена ({self.config.pending_turns_max}). "
+                    "Удалите задачу через /queue cancel НОМЕР.",
+                )
+            else:
+                position = len(self.state.data.get("queue", []))
+                reason = (
+                    "выполняется другая задача"
+                    if self.busy
+                    else "сначала требуется /recover"
+                )
+                await self.tg.send_message(
+                    chat_id,
+                    f"Задача добавлена в очередь: №{position} · {queued['id']} "
+                    f"({reason}).",
+                )
+            return
+        self.start_job(chat_id, job)
 
     @property
     def busy(self) -> bool:
         return self.turn_task is not None and not self.turn_task.done()
+
+    @property
+    def recovery_pending(self) -> bool:
+        return bool(
+            self.state.data.get("active_turn")
+            or self.state.data.get("pending_delivery")
+        )
 
     async def send_help(self, chat_id: int) -> None:
         await self.tg.send_message(
@@ -486,6 +591,11 @@ class Receiver:
                 "/sessions — список сессий\n"
                 "/use НОМЕР — выбрать сессию\n"
                 "/status — безопасный статус\n"
+                "/queue — посмотреть очередь\n"
+                "/queue cancel НОМЕР — удалить задачу\n"
+                "/queue clear — очистить очередь\n"
+                "/plan ЗАДАЧА — сначала согласовать план\n"
+                "/recover — проверить незавершённый ход\n"
                 "/cancel — остановить текущую задачу\n"
                 "/send ПУТЬ — предложить файл из Codex outbox\n"
                 "/help — эта справка\n\n"
@@ -501,11 +611,79 @@ class Receiver:
                 "Агент: Codex App Server\n"
                 f"Привязка: {'готова' if self.state.paired else 'нет'}\n"
                 f"Задача: {'выполняется' if self.busy else 'нет'}\n"
+                f"Очередь: {len(self.state.data.get('queue', []))}\n"
+                f"Восстановление: {'ожидается' if self.state.data.get('active_turn') else 'нет'}\n"
+                f"Недоставленный ответ: {'да' if self.state.data.get('pending_delivery') else 'нет'}\n"
                 f"Сессия: {short_id(self.state.data.get('current_thread_id'))}\n"
                 f"Профиль: {self.config.permission_profile}\n"
                 f"Рабочая папка: {self.config.default_cwd}"
             ),
         )
+
+    async def handle_queue_command(self, chat_id: int, argument: str) -> None:
+        self.state.prune_queue()
+        parts = argument.split()
+        if parts and parts[0].lower() == "clear":
+            count = self.state.clear_queue()
+            await self.tg.send_message(chat_id, f"Очередь очищена: удалено {count}.")
+            return
+        if len(parts) == 2 and parts[0].lower() in {"cancel", "delete"}:
+            if self.state.remove_queue(parts[1]):
+                await self.tg.send_message(chat_id, "Задача удалена из очереди.")
+            else:
+                await self.tg.send_message(chat_id, "Задача в очереди не найдена.")
+            return
+        if parts:
+            await self.tg.send_message(
+                chat_id,
+                "Команды: /queue, /queue cancel НОМЕР, /queue clear.",
+            )
+            return
+        queue = self.state.data.get("queue", [])
+        if not queue:
+            await self.tg.send_message(chat_id, "Очередь пуста.")
+            return
+        lines = [f"Очередь — {len(queue)}/{self.config.pending_turns_max}:"]
+        for index, item in enumerate(queue, 1):
+            raw = " ".join(str(item.get("text") or "").split())
+            title = raw[:100] + ("…" if len(raw) > 100 else "")
+            mode = "план · " if item.get("plan_mode") else ""
+            lines.append(f"\n{index}. {mode}{item.get('id')}\n{title}")
+        lines.append("\nУдалить: /queue cancel НОМЕР\nОчистить: /queue clear")
+        await self.tg.send_message(chat_id, "\n".join(lines))
+
+    def start_job(self, chat_id: int, job: dict[str, Any]) -> None:
+        if self.busy or self.recovery_pending:
+            raise RuntimeError("Cannot start a second Codex turn")
+        self.turn_task = asyncio.create_task(
+            self.run_user_turn(chat_id, job), name="codex-turn"
+        )
+
+    async def start_next_queued(self) -> None:
+        if (
+            self.stop_event.is_set()
+            or self.busy
+            or not self.state.paired
+            or self.state.data.get("active_turn")
+            or self.state.data.get("pending_delivery")
+        ):
+            return
+        job = self.state.pop_queue()
+        if not job:
+            return
+        chat_id = int(self.state.data["owner_chat_id"])
+        image_raw = job.get("local_image")
+        if image_raw and not Path(str(image_raw)).is_file():
+            await self.tg.send_message(
+                chat_id,
+                f"Задача {job.get('id')} пропущена: вложение больше недоступно.",
+            )
+            await self.start_next_queued()
+            return
+        await self.tg.send_message(
+            chat_id, f"▶️ Запускаю следующую задачу из очереди: {job.get('id')}."
+        )
+        self.start_job(chat_id, job)
 
     @staticmethod
     def thread_title(item: dict[str, Any]) -> str:
@@ -641,11 +819,14 @@ class Receiver:
         self.log.info("event=attachment_saved name=%s", destination.name)
         return destination
 
-    async def run_user_turn(
-        self, chat_id: int, text: str, local_image: Path | None
-    ) -> None:
+    async def run_user_turn(self, chat_id: int, job: dict[str, Any]) -> None:
+        job_id = str(job.get("id") or secrets.token_hex(4))
+        text = str(job.get("text") or "")
+        image_raw = job.get("local_image")
+        local_image = Path(str(image_raw)) if image_raw else None
         self.live_turn_id = None
         self.live_text = ""
+        self.live_plan = ""
         preview = await self.tg.send_message(chat_id, "⏳ Codex начал задачу…")
         preview_message_id = preview.get("message_id")
         typing_task = asyncio.create_task(
@@ -656,14 +837,27 @@ class Receiver:
             name="telegram-stream-preview",
         )
         preview_status = "⚠️ Задача завершилась с ошибкой."
+        started_turn_id = ""
         try:
             current = self.state.data.get("current_thread_id")
             fork_source = self.state.data.get("fork_source_thread_id")
+
+            async def turn_started(thread_id: str, turn_id: str) -> None:
+                nonlocal started_turn_id
+                started_turn_id = turn_id
+                self.state.set_active_turn(
+                    job_id=job_id,
+                    thread_id=thread_id,
+                    turn_id=turn_id,
+                    started_at=int(time.time()),
+                )
+
             thread_id, result = await self.codex.run_turn(
                 str(current) if current else None,
                 text,
                 local_image,
                 fork_from_thread_id=str(fork_source) if fork_source else None,
+                turn_started_handler=turn_started,
             )
             if current:
                 self.state.touch_session(thread_id)
@@ -672,31 +866,19 @@ class Receiver:
             status = result.get("status")
             if status == "completed":
                 preview_status = "✅ Codex завершил задачу."
-                final_text = str(result.get("final_text") or "")
-                marker = SEND_MARKER.search(final_text)
-                clean_text = SEND_MARKER.sub("", final_text).strip()
-                generated_media = [
-                    Path(value)
-                    for value in result.get("generated_media", [])
-                    if isinstance(value, str)
-                ]
-                if clean_text:
-                    for chunk in split_telegram_text(
-                        clean_text, self.config.max_text_units
-                    ):
-                        await self.tg.send_message(chat_id, chunk)
-                elif not generated_media:
-                    await self.tg.send_message(
-                        chat_id, "(Codex завершил задачу без текстового ответа.)"
-                    )
-                if marker:
-                    await self.offer_file(chat_id, Path(marker.group(1).strip()))
-                for generated_path in generated_media:
-                    await self.send_generated_media(chat_id, generated_path)
+                self.state.stage_delivery(
+                    job_id=job_id,
+                    thread_id=thread_id,
+                    turn_id=started_turn_id,
+                    result=self.delivery_result(result),
+                )
+                await self.deliver_pending(chat_id)
             elif status == "interrupted":
+                self.state.clear_active_turn()
                 preview_status = "⏹ Задача остановлена."
                 await self.tg.send_message(chat_id, "Задача остановлена.")
             else:
+                self.state.clear_active_turn()
                 safe_error = str(result.get("error") or "Codex завершил ход с ошибкой")[:500]
                 await self.tg.send_message(chat_id, f"Codex: {safe_error}")
         except (CodexProtocolError, TelegramError, RuntimeError) as exc:
@@ -704,9 +886,9 @@ class Receiver:
             detail = str(exc)[:420]
             if "Codex App Server stopped during the turn" in detail:
                 detail = (
-                    "Codex App Server перезапустится на следующем сообщении. "
-                    "Текущая задача могла выполниться частично, поэтому перед повтором "
-                    "проверьте файлы и состояние."
+                    "Codex App Server остановился, но идентификаторы хода сохранены. "
+                    "Задача не будет запущена повторно автоматически. Проверьте "
+                    "результат командой /recover check."
                 )
             await self.tg.send_message(
                 chat_id,
@@ -732,12 +914,212 @@ class Receiver:
                     self.log.warning("event=stream_preview_final_edit_failed")
             self.live_turn_id = None
             self.live_text = ""
+            self.live_plan = ""
+            if self.turn_task is asyncio.current_task():
+                self.turn_task = None
+            await self.start_next_queued()
+
+    @staticmethod
+    def delivery_result(result: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "status": str(result.get("status") or ""),
+            "final_text": str(result.get("final_text") or ""),
+            "error": str(result.get("error") or "")[:500],
+            "generated_media": [
+                str(value)
+                for value in result.get("generated_media", [])
+                if isinstance(value, str)
+            ],
+        }
+
+    async def deliver_pending(self, chat_id: int, *, force: bool = False) -> bool:
+        pending = self.state.data.get("pending_delivery")
+        if not isinstance(pending, dict):
+            return False
+        if pending.get("delivery_started") and not force:
+            return False
+        self.state.mark_delivery_started()
+        result = pending.get("result")
+        if not isinstance(result, dict):
+            raise RuntimeError("Invalid pending delivery")
+        final_text = str(result.get("final_text") or "")
+        marker = SEND_MARKER.search(final_text)
+        clean_text = SEND_MARKER.sub("", final_text).strip()
+        generated_media = [
+            Path(value)
+            for value in result.get("generated_media", [])
+            if isinstance(value, str)
+        ]
+        if clean_text:
+            for chunk in split_telegram_text(clean_text, self.config.max_text_units):
+                await self.tg.send_message(chat_id, chunk)
+        elif not generated_media:
+            await self.tg.send_message(
+                chat_id, "(Codex завершил задачу без текстового ответа.)"
+            )
+        if marker:
+            await self.offer_file(chat_id, Path(marker.group(1).strip()))
+        for generated_path in generated_media:
+            await self.send_generated_media(chat_id, generated_path)
+        self.state.clear_delivery()
+        return True
+
+    async def recover_on_start(self) -> None:
+        if not self.state.paired:
+            return
+        chat_id = int(self.state.data["owner_chat_id"])
+        pending = self.state.data.get("pending_delivery")
+        if isinstance(pending, dict):
+            if pending.get("delivery_started"):
+                await self.tg.send_message(
+                    chat_id,
+                    "⚠️ После перезапуска найден ответ с неопределённым статусом "
+                    "доставки. Чтобы не прислать дубликат, он не отправлен автоматически.\n"
+                    "/recover resend — отправить снова\n"
+                    "/recover discard — считать доставленным",
+                )
+            else:
+                try:
+                    await self.deliver_pending(chat_id)
+                    await self.tg.send_message(
+                        chat_id, "✅ Ответ восстановлен и доставлен после перезапуска."
+                    )
+                except (TelegramError, RuntimeError):
+                    self.log.warning("event=recovery_delivery_failed")
+            return
+        if self.state.data.get("active_turn"):
+            await self.recover_active_turn(chat_id)
+
+    async def recover_active_turn(self, chat_id: int) -> None:
+        active = self.state.data.get("active_turn")
+        if not isinstance(active, dict):
+            await self.tg.send_message(chat_id, "Незавершённого хода нет.")
+            return
+        thread_id = str(active.get("thread_id") or "")
+        turn_id = str(active.get("turn_id") or "")
+        if not thread_id or not turn_id:
+            self.state.clear_active_turn()
+            await self.tg.send_message(chat_id, "Повреждённая запись восстановления удалена.")
+            return
+        try:
+            result = await self.codex.read_turn(thread_id, turn_id)
+        except CodexProtocolError as exc:
+            await self.tg.send_message(
+                chat_id, f"Пока не удалось проверить ход Codex: {str(exc)[:300]}"
+            )
+            return
+        if result is None:
+            await self.tg.send_message(
+                chat_id,
+                "Codex пока не вернул сохранённый ход. Повторите /recover check позже "
+                "или /recover discard, если результат уже не нужен.",
+            )
+            return
+        status = result.get("status")
+        if status == "completed":
+            self.state.stage_delivery(
+                job_id=str(active.get("job_id") or "recovered"),
+                thread_id=thread_id,
+                turn_id=turn_id,
+                result=self.delivery_result(result),
+            )
+            try:
+                await self.deliver_pending(chat_id)
+                await self.tg.send_message(
+                    chat_id, "✅ Завершённый ход восстановлен из истории Codex."
+                )
+                await self.start_next_queued()
+            except (TelegramError, RuntimeError):
+                self.log.warning("event=recovery_delivery_failed")
+            return
+        if status in {"failed", "interrupted"}:
+            self.state.clear_active_turn()
+            detail = str(result.get("error") or status)[:300]
+            await self.tg.send_message(
+                chat_id, f"Восстановленный ход завершён без результата: {detail}"
+            )
+            await self.start_next_queued()
+            return
+        await self.tg.send_message(
+            chat_id,
+            "Ход всё ещё отмечен в Codex как выполняющийся. Приёмщик не запускает "
+            "его повторно, чтобы не продублировать изменения. Проверьте позже: /recover check.",
+        )
+
+    async def handle_recover_command(self, chat_id: int, argument: str) -> None:
+        command = argument.strip().lower() or "check"
+        if command in {"check", "status"}:
+            pending = self.state.data.get("pending_delivery")
+            if isinstance(pending, dict):
+                state = (
+                    "доставка могла начаться"
+                    if pending.get("delivery_started")
+                    else "ответ ещё не отправлялся"
+                )
+                await self.tg.send_message(
+                    chat_id,
+                    f"Есть сохранённый ответ: {state}.\n"
+                    "/recover resend — отправить\n/recover discard — удалить запись",
+                )
+                return
+            await self.recover_active_turn(chat_id)
+            return
+        if command == "resend":
+            if await self.deliver_pending(chat_id, force=True):
+                await self.tg.send_message(chat_id, "Сохранённый ответ отправлен повторно.")
+                await self.start_next_queued()
+            else:
+                await self.tg.send_message(chat_id, "Сохранённого ответа нет.")
+            return
+        if command == "discard":
+            had_state = bool(
+                self.state.data.get("active_turn")
+                or self.state.data.get("pending_delivery")
+            )
+            self.state.clear_active_turn()
+            self.state.clear_delivery()
+            await self.tg.send_message(
+                chat_id,
+                "Запись восстановления удалена."
+                if had_state
+                else "Записей восстановления нет.",
+            )
+            await self.start_next_queued()
+            return
+        await self.tg.send_message(
+            chat_id,
+            "Команды: /recover check, /recover resend, /recover discard.",
+        )
 
     def capture_stream_delta(self, turn_id: str, delta: str) -> None:
         if self.live_turn_id not in {None, turn_id}:
             return
         self.live_turn_id = turn_id
         self.live_text = (self.live_text + delta)[-16_000:]
+
+    def capture_plan_update(
+        self,
+        turn_id: str,
+        plan: list[dict[str, Any]],
+        explanation: str | None,
+    ) -> None:
+        if self.live_turn_id not in {None, turn_id}:
+            return
+        self.live_turn_id = turn_id
+        icons = {
+            "pending": "○",
+            "inProgress": "◉",
+            "completed": "✓",
+        }
+        lines = ["План Codex:"]
+        if explanation:
+            lines.append(explanation[:600])
+        for item in plan[:20]:
+            lines.append(
+                f"{icons.get(str(item.get('status')), '○')} "
+                f"{str(item.get('step') or '')[:500]}"
+            )
+        self.live_plan = "\n".join(lines)
 
     async def stream_preview(
         self, chat_id: int, message_id: object, interval: float = 1.0
@@ -748,10 +1130,11 @@ class Receiver:
         try:
             while True:
                 await asyncio.sleep(interval)
-                if not self.live_text or self.live_text == previous:
+                visible = self.live_text or self.live_plan
+                if not visible or visible == previous:
                     continue
-                previous = self.live_text
-                tail = self.live_text[-3300:]
+                previous = visible
+                tail = visible[-3300:]
                 text = "⚙️ Codex работает…\n\n" + tail
                 try:
                     await self.tg.edit_message_text(chat_id, message_id, text)
@@ -770,6 +1153,96 @@ class Receiver:
                 await asyncio.sleep(4)
         except asyncio.CancelledError:
             return
+
+    async def request_codex(
+        self, method: str, params: dict[str, Any], item: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        if method == "item/tool/requestUserInput":
+            return await self.request_user_input(params)
+        return await self.request_approval(method, params, item)
+
+    async def request_user_input(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not self.state.paired:
+            raise RuntimeError("Owner is not paired")
+        questions = params.get("questions")
+        if not isinstance(questions, list) or not questions:
+            raise RuntimeError("Codex sent no questions")
+        chat_id = int(self.state.data["owner_chat_id"])
+        auto_ms = params.get("autoResolutionMs")
+        auto_seconds = (
+            max(1.0, min(float(auto_ms) / 1000.0, 240.0))
+            if isinstance(auto_ms, int) and auto_ms > 0
+            else None
+        )
+        answers: dict[str, dict[str, list[str]]] = {}
+        for question in questions[:3]:
+            if not isinstance(question, dict) or not isinstance(question.get("id"), str):
+                continue
+            options = [
+                option
+                for option in (question.get("options") or [])
+                if isinstance(option, dict) and isinstance(option.get("label"), str)
+            ][:8]
+            nonce = secrets.token_urlsafe(8)
+            loop = asyncio.get_running_loop()
+            future: asyncio.Future[str] = loop.create_future()
+            allow_other = bool(question.get("isOther")) or not options
+            timeout = auto_seconds or self.config.approval_timeout
+            self.pending_inputs[nonce] = PendingInput(
+                future=future,
+                expires_at=time.time() + timeout,
+                allow_other=allow_other,
+                options=tuple(str(option["label"]) for option in options),
+            )
+            rows = [
+                [
+                    {
+                        "text": str(option["label"])[:50],
+                        "callback_data": f"ui:{nonce}:{index}",
+                    }
+                ]
+                for index, option in enumerate(options)
+            ]
+            if allow_other:
+                rows.append(
+                    [{"text": "Другой ответ…", "callback_data": f"ui:{nonce}:other"}]
+                )
+            descriptions = "\n".join(
+                f"• {option['label']}: {str(option.get('description') or '')[:300]}"
+                for option in options
+            )
+            secret_note = (
+                "\n\n⚠️ Ответ будет передан через Telegram; не отправляйте здесь пароль."
+                if question.get("isSecret")
+                else ""
+            )
+            await self.tg.send_message(
+                chat_id,
+                f"❓ {str(question.get('header') or 'Вопрос')[:80]}\n\n"
+                f"{str(question.get('question') or '')[:1200]}"
+                + (f"\n\n{descriptions}" if descriptions else "")
+                + secret_note,
+                reply_markup={"inline_keyboard": rows},
+            )
+            try:
+                answer = await asyncio.wait_for(future, timeout)
+            except asyncio.TimeoutError:
+                if auto_seconds is not None and options:
+                    answer = str(options[0]["label"])
+                    await self.tg.send_message(
+                        chat_id,
+                        f"Время ответа истекло; Codex продолжает с вариантом «{answer}».",
+                    )
+                else:
+                    raise RuntimeError("Telegram user input timed out")
+            finally:
+                self.pending_inputs.pop(nonce, None)
+                if self.awaiting_input_nonce == nonce:
+                    self.awaiting_input_nonce = None
+            answers[str(question["id"])] = {"answers": [answer]}
+        if not answers:
+            raise RuntimeError("Codex questions were invalid")
+        return {"answers": answers}
 
     async def request_approval(
         self, method: str, params: dict[str, Any], item: dict[str, Any] | None
@@ -907,6 +1380,33 @@ class Receiver:
                 return
             pending.future.set_result(True)
             await self.tg.answer_callback(callback_id, "Разрешено")
+            return
+
+        if len(parts) == 3 and parts[0] == "ui":
+            _, nonce, choice = parts
+            pending_input = self.pending_inputs.get(nonce)
+            if (
+                not pending_input
+                or pending_input.expires_at < time.time()
+                or pending_input.future.done()
+            ):
+                await self.tg.answer_callback(callback_id, "Вопрос уже закрыт")
+                return
+            if choice == "other" and pending_input.allow_other:
+                self.awaiting_input_nonce = nonce
+                await self.tg.answer_callback(callback_id, "Жду текстовый ответ")
+                await self.tg.send_message(
+                    chat_id, "Напишите ответ следующим обычным сообщением."
+                )
+                return
+            try:
+                index = int(choice)
+                answer = pending_input.options[index]
+            except (ValueError, IndexError):
+                await self.tg.answer_callback(callback_id, "Вариант недоступен")
+                return
+            pending_input.future.set_result(answer)
+            await self.tg.answer_callback(callback_id, "Ответ передан")
             return
 
         if len(parts) == 3 and parts[0] == "file":

@@ -26,8 +26,9 @@ https://github.com/tonytrue92-beep/telegram-codex-receiver.
 9. Выполни pair и покажи только одноразовый pairing code.
 10. Проведи меня через /pair КОД и inline-подтверждение.
 11. Выполни activate и status установщиком для текущей ОС.
-12. Проверь /status, /sessions, обычную задачу, отказ в approval и подтвержденную
-    отправку тестового файла из outbox.
+12. Проверь `/status`, `/sessions`, обычную задачу, две задачи подряд через
+    `/queue`, согласование через `/plan`, `/recover`, отказ в approval и
+    подтвержденную отправку тестового файла из outbox.
 
 Не используй sudo или запуск от администратора. Не меняй чужие Telegram-боты,
 webhook, LaunchAgent, scheduled task, сервисы, Codex-сессии и файлы вне

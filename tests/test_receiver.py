@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from gateway import Receiver, SEND_MARKER, safe_filename, split_telegram_text
 from receiver.config import codex_command, codex_environment
 from receiver.codex_app import CodexAppServer
-from receiver.state import begin_pairing, confirm_pairing, generate_pairing
+from receiver.state import StateStore, begin_pairing, confirm_pairing, generate_pairing
 
 
 class TextTests(unittest.TestCase):
@@ -57,6 +59,70 @@ class PairingTests(unittest.TestCase):
             self.assertFalse(confirm_pairing(path, str(nonce), 11, 11))
             self.assertTrue(confirm_pairing(path, str(nonce), 10, 10))
             self.assertFalse(path.exists())
+
+
+class StateReliabilityTests(unittest.TestCase):
+    def test_queue_and_recovery_journal_survive_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            store = StateStore(path)
+            first = store.enqueue(
+                "первая задача",
+                None,
+                max_items=2,
+                max_age_seconds=7200,
+            )
+            second = store.enqueue(
+                "вторая задача",
+                Path(directory) / "image.png",
+                max_items=2,
+                max_age_seconds=7200,
+                plan_mode=True,
+            )
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(second)
+            self.assertIsNone(
+                store.enqueue(
+                    "лишняя задача",
+                    None,
+                    max_items=2,
+                    max_age_seconds=7200,
+                )
+            )
+            store.set_active_turn(
+                job_id="job-1",
+                thread_id="thread-1",
+                turn_id="turn-1",
+                started_at=123,
+            )
+
+            reloaded = StateStore(path)
+            self.assertEqual(len(reloaded.data["queue"]), 2)
+            self.assertEqual(reloaded.data["active_turn"]["turn_id"], "turn-1")
+            self.assertEqual(reloaded.pop_queue()["text"], "первая задача")
+            reloaded.stage_delivery(
+                job_id="job-1",
+                thread_id="thread-1",
+                turn_id="turn-1",
+                result={"status": "completed", "final_text": "готово"},
+            )
+            final = StateStore(path)
+            self.assertIsNone(final.data["active_turn"])
+            self.assertFalse(final.data["pending_delivery"]["delivery_started"])
+
+    def test_expired_queue_entries_are_pruned(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            store = StateStore(path)
+            store.enqueue(
+                "устаревшая",
+                None,
+                max_items=2,
+                max_age_seconds=300,
+            )
+            removed = store.prune_queue(now=int(time.time()) + 301)
+            self.assertEqual(removed, 1)
+            self.assertEqual(store.data["queue"], [])
 
 
 class EnvironmentTests(unittest.TestCase):
@@ -144,6 +210,128 @@ class StreamingTests(unittest.TestCase):
             app._turn_results["turn-2"]["generated_media"],
             ["/trusted/generated/image.png"],
         )
+
+    def test_plan_updates_are_forwarded(self) -> None:
+        received: list[tuple[str, list[dict[str, str]], str | None]] = []
+        app = object.__new__(CodexAppServer)
+        app.plan_handler = lambda turn_id, plan, explanation: received.append(
+            (turn_id, plan, explanation)
+        )
+        app._handle_notification(
+            "turn/plan/updated",
+            {
+                "turnId": "turn-plan",
+                "explanation": "Проверяем перед изменениями",
+                "plan": [{"step": "Сверить файлы", "status": "inProgress"}],
+            },
+        )
+        self.assertEqual(received[0][0], "turn-plan")
+        self.assertEqual(received[0][1][0]["status"], "inProgress")
+
+
+class RecoveryReadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_read_turn_extracts_final_text_and_generated_media(self) -> None:
+        app = object.__new__(CodexAppServer)
+        app.start = AsyncMock()
+        app.request = AsyncMock(
+            return_value={
+                "thread": {
+                    "turns": [
+                        {
+                            "id": "turn-1",
+                            "status": "completed",
+                            "items": [
+                                {
+                                    "id": "message-1",
+                                    "type": "agentMessage",
+                                    "phase": "final_answer",
+                                    "text": "Готово",
+                                },
+                                {
+                                    "id": "image-1",
+                                    "type": "imageGeneration",
+                                    "status": "completed",
+                                    "savedPath": "/trusted/image.png",
+                                },
+                            ],
+                        }
+                    ]
+                }
+            }
+        )
+
+        result = await app.read_turn("thread-1", "turn-1")
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["final_text"], "Готово")
+        self.assertEqual(result["generated_media"], ["/trusted/image.png"])
+        app.request.assert_awaited_once_with(
+            "thread/read",
+            {"threadId": "thread-1", "includeTurns": True},
+            timeout=30,
+        )
+
+
+class StructuredInputTests(unittest.IsolatedAsyncioTestCase):
+    async def test_selected_option_is_returned_in_app_server_shape(self) -> None:
+        receiver = object.__new__(Receiver)
+        receiver.state = SimpleNamespace(
+            paired=True,
+            data={"owner_chat_id": 42},
+        )
+        receiver.config = SimpleNamespace(approval_timeout=30)
+        receiver.tg = SimpleNamespace(send_message=AsyncMock())
+        receiver.pending_inputs = {}
+        receiver.awaiting_input_nonce = None
+
+        task = asyncio.create_task(
+            receiver.request_user_input(
+                {
+                    "questions": [
+                        {
+                            "id": "decision",
+                            "header": "План",
+                            "question": "Продолжить?",
+                            "options": [
+                                {"label": "Продолжить", "description": "Выполнить план"},
+                                {"label": "Отмена", "description": "Ничего не менять"},
+                            ],
+                        }
+                    ]
+                }
+            )
+        )
+        await asyncio.sleep(0)
+        pending = next(iter(receiver.pending_inputs.values()))
+        pending.future.set_result("Продолжить")
+
+        result = await task
+
+        self.assertEqual(
+            result,
+            {"answers": {"decision": {"answers": ["Продолжить"]}}},
+        )
+
+
+class DeliveryJournalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_uncertain_delivery_is_not_automatically_repeated(self) -> None:
+        receiver = object.__new__(Receiver)
+        receiver.state = SimpleNamespace(
+            data={
+                "pending_delivery": {
+                    "delivery_started": True,
+                    "result": {"status": "completed", "final_text": "Готово"},
+                }
+            }
+        )
+        receiver.tg = SimpleNamespace(send_message=AsyncMock())
+
+        delivered = await receiver.deliver_pending(42)
+
+        self.assertFalse(delivered)
+        receiver.tg.send_message.assert_not_awaited()
 
 
 class GeneratedMediaTests(unittest.TestCase):
